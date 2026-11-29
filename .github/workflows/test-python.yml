@@ -70,7 +70,7 @@ jobs:
           .venv/bin/python -c "import custom_actions"
 
   test-all:
-    runs-on: ${{ matrix.test_group == 'unit-sandbox' && 'graphide-linux-x64-32' || 'graphide-linux-x64-16' }}
+    runs-on: ${{ (startsWith(matrix.test_group, 'unit-') || matrix.test_group == 'temporal-attribution') && 'graphide-linux-x64-32' || 'graphide-linux-x64-16' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -80,6 +80,8 @@ jobs:
           - unit-2
           - unit-3
           - unit-4
+          - unit-5
+          - unit-6
           - unit-sandbox
           - registry
           - temporal-attribution
@@ -122,7 +124,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/sandbox-image-cache
-          key: tracecat-sandbox-img-v1-${{ hashFiles('Dockerfile', 'docker/**', 'pyproject.toml', 'uv.lock', 'tracecat/**', 'packages/**', 'docs/docs.json') }}
+          key: tracecat-sandbox-img-v2-${{ hashFiles('Dockerfile', 'docker/**', 'pyproject.toml', 'uv.lock', 'tracecat/**/*.py', 'packages/**/*.py', 'docs/docs.json') }}
 
       - name: Run environment setup script
         run: |
@@ -235,8 +237,9 @@ jobs:
           compose_files=(-f docker-compose.dev.yml -f /tmp/tracecat-ci-fast.yml)
           services=(postgres_db minio redis)
 
+          # temporal-attribution uses WorkflowEnvironment.start_local() and does not need Docker Temporal
           case "${{ matrix.test_group }}" in
-            temporal-*)
+            temporal-1|temporal-2)
               services=(temporal postgres_db minio redis)
               cat > /tmp/tracecat-ci-temporal.yml <<'YAML'
           services:
@@ -326,7 +329,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/sandbox-image-cache
-          key: tracecat-sandbox-img-v1-${{ hashFiles('Dockerfile', 'docker/**', 'pyproject.toml', 'uv.lock', 'tracecat/**', 'packages/**', 'docs/docs.json') }}
+          key: tracecat-sandbox-img-v2-${{ hashFiles('Dockerfile', 'docker/**', 'pyproject.toml', 'uv.lock', 'tracecat/**/*.py', 'packages/**/*.py', 'docs/docs.json') }}
 
       - name: Verify automatic vector provisioning completed
         run: |
@@ -334,7 +337,7 @@ jobs:
             psql -X -U postgres -d postgres -f /usr/local/share/tracecat/pgvector.sql
 
       - name: Register Temporal search attributes
-        if: startsWith(matrix.test_group, 'temporal-')
+        if: matrix.test_group == 'temporal-1' || matrix.test_group == 'temporal-2'
         run: |
           set -euo pipefail
 
@@ -436,9 +439,9 @@ jobs:
           )
 
           case "$group" in
-            unit-[1-4])
+            unit-[1-6])
               shard_idx=$(( ${group#unit-} - 1 ))
-              mapfile -t shard_files < <(python3 - "$shard_idx" 4 <<'PY'
+              mapfile -t shard_files < <(python3 - "$shard_idx" 6 <<'PY'
           import os, pathlib, sys
           idx, total = int(sys.argv[1]), int(sys.argv[2])
           sandbox = {
@@ -469,10 +472,13 @@ jobs:
               .venv/bin/pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
               ;;
             temporal-attribution)
+              # Run the long backoff attribution cases immediately at t=0 on their own workers.
               TRACECAT_TEST_API_MODE=inprocess \
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
-              .venv/bin/pytest tests/temporal/test_durable_agent_runtime_error_attribution.py -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              .venv/bin/pytest tests/temporal/test_durable_agent_runtime_error_attribution.py \
+                -k "managed_litellm or stream_disconnect" \
+                -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
             temporal-1)
               TRACECAT_TEST_API_MODE=inprocess \
@@ -512,6 +518,15 @@ jobs:
               TRACECAT__DB_MAX_OVERFLOW=9 \
               .venv/bin/pytest tests/temporal -m "requires_api and not live_secret" -ra -o faulthandler_timeout=300
               ;;
+            registry)
+              .venv/bin/pytest tests/registry -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              TRACECAT_TEST_API_MODE=inprocess \
+              TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
+              TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
+              .venv/bin/pytest tests/temporal/test_durable_agent_runtime_error_attribution.py \
+                -k "not (managed_litellm or stream_disconnect)" \
+                -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
             *)
               .venv/bin/pytest "tests/${group}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
@@ -532,7 +547,7 @@ jobs:
           echo "=== Redis Logs ==="
           docker compose -f docker-compose.dev.yml logs redis --tail=200
 
-          if [[ "${{ matrix.test_group }}" == temporal-* ]]; then
+          if [[ "${{ matrix.test_group }}" == temporal-1 || "${{ matrix.test_group }}" == temporal-2 ]]; then
             echo "=== Temporal Logs ==="
             docker compose -f docker-compose.dev.yml logs temporal --tail=200
           fi
