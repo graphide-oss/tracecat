@@ -88,6 +88,7 @@ jobs:
           - temporal-1
           - temporal-2
           - temporal-3
+          - temporal-4
           - temporal-api
           # - ee # TODO: re-enable this when we have tests
     steps:
@@ -99,11 +100,7 @@ jobs:
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           version: "0.13.4"
-          enable-cache: true
-          cache-suffix: test-all-v2
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
+          enable-cache: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
@@ -149,8 +146,7 @@ jobs:
           # Sync Python environment and pre-compile repo/test bytecode in background
           (
             if [ "${{ steps.venv-cache.outputs.cache-hit }}" = "true" ]; then
-              uv sync --frozen --offline --no-install-workspace || uv sync --frozen
-              uv sync --frozen --offline --no-deps
+              uv sync --frozen --offline || uv sync --frozen
             else
               uv sync --frozen
             fi
@@ -465,14 +461,14 @@ jobs:
             ee)
               .venv/bin/pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
               ;;
-            temporal-[1-3])
+            temporal-[1-4])
               shard_idx=$(( ${group#temporal-} - 1 ))
               mapfile -t shard_files < <(python3 - "$shard_idx" <<'PY'
           import pathlib, sys
           idx = int(sys.argv[1])
           s1 = {"tests/temporal/test_workflows.py"}
-          s2 = {
-              "tests/temporal/test_durable_agent_runtime_error_attribution.py",
+          s2 = {"tests/temporal/test_durable_agent_runtime_error_attribution.py"}
+          s3 = {
               "tests/temporal/test_durable_agent_workflow.py",
               "tests/temporal/test_runtime_error_attribution.py",
           }
@@ -480,7 +476,8 @@ jobs:
           buckets = [
               sorted(f for f in all_files if f in s1),
               sorted(f for f in all_files if f in s2),
-              sorted(f for f in all_files if f not in s1 and f not in s2),
+              sorted(f for f in all_files if f in s3),
+              sorted(f for f in all_files if f not in s1 and f not in s2 and f not in s3),
           ]
           for f in buckets[idx]:
               print(f)
