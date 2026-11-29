@@ -1,6 +1,7 @@
 name: Test pnpm build
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -19,19 +20,14 @@ permissions:
 
 jobs:
   push-ui-to-ghcr-test:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Disable IPv6 (Blacksmith VMs lack IPv6 routing)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
-
       - name: Set up Docker builder
-        uses: useblacksmith/setup-docker-builder@78f41686563c732ccc097f7baac2f092f67538f0 # v1
+        uses: docker/setup-buildx-action@v3
 
       - name: Extract Docker metadata
         id: meta
@@ -63,5 +59,7 @@ jobs:
             NEXT_SERVER_API_URL=${{ env.NEXT_SERVER_API_URL }}
             NODE_ENV=${{ env.NODE_ENV }}
           push: false
+          cache-from: type=gha,scope=tracecat-ui-build
+          cache-to: type=gha,scope=tracecat-ui-build,mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

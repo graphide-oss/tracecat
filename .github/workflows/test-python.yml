@@ -1,6 +1,7 @@
 name: Run Python tests
 
 on:
+  workflow_dispatch:
   push:
     branches: ["main"]
     paths:
@@ -35,7 +36,7 @@ env:
 
 jobs:
   test-custom-registry-install:
-    runs-on: blacksmith-8vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -52,12 +53,12 @@ jobs:
             uv.lock
 
       - name: Set up Python 3.12
-        uses: useblacksmith/setup-python@943b05a7c4ca70c2360391137527a37bee33fb1d # v6
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
           python-version: "3.12"
 
       - name: Clone custom registry starter
-        run: git clone https://github.com/TracecatHQ/custom-integrations-starter-kit
+        run: git clone --depth 1 https://github.com/TracecatHQ/custom-integrations-starter-kit
 
       - name: Install dependencies
         working-directory: custom-integrations-starter-kit
@@ -67,15 +68,22 @@ jobs:
           .venv/bin/python -c "import custom_actions"
 
   test-all:
-    runs-on: blacksmith-8vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         test_group:
-          - unit
+          - unit-lock
+          - unit-1
+          - unit-2
+          - unit-3
+          - unit-4
           - unit-sandbox
           - registry
-          - temporal
+          - temporal-1
+          - temporal-2
+          - temporal-api
           # - ee # TODO: re-enable this when we have tests
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -92,14 +100,12 @@ jobs:
             uv.lock
 
       - name: Set up Python 3.12
-        uses: useblacksmith/setup-python@943b05a7c4ca70c2360391137527a37bee33fb1d # v6
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
           python-version: "3.12"
 
-      - name: Disable IPv6 (Blacksmith VMs lack IPv6 routing)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Run environment setup script
         run: |
@@ -111,35 +117,115 @@ jobs:
       - name: Check automatic Compose pgvector wiring
         run: bash scripts/tests/test_pgvector_compose.sh
 
-      # PRs test their own candidate, before its GHCR tag is published.
-      - name: Build PostgreSQL candidate image
-        run: bash scripts/postgres/build-image.sh
-
-      - name: Start core Docker services and install dependencies
+      - name: Build images, start core Docker services, and sync Python deps in parallel
         run: |
           set -euo pipefail
 
-          compose_files=(-f docker-compose.dev.yml)
-          services=(postgres_db minio redis)
-
-          uv sync --frozen &
+          # Start Python dependency sync immediately in background
+          uv sync --frozen > /tmp/uv-sync.log 2>&1 &
           uv_sync_pid=$!
-          cleanup_uv_sync() {
-            if kill -0 "$uv_sync_pid" 2>/dev/null; then
-              kill "$uv_sync_pid" 2>/dev/null || true
-            fi
-          }
-          trap cleanup_uv_sync EXIT
 
-          if [ "${{ matrix.test_group }}" = "temporal" ]; then
-            services=(temporal postgres_db minio redis)
-            cat > /tmp/tracecat-ci-postgres.yml <<'YAML'
+          # For unit-sandbox, build sandbox test image concurrently with Postgres build and services
+          sandbox_pid=""
+          if [ "${{ matrix.test_group }}" = "unit-sandbox" ]; then
+            docker buildx build \
+              --target test \
+              --tag tracecat-sandbox-test:ci \
+              --cache-from type=gha,scope=tracecat-sandbox-test \
+              --cache-to type=gha,scope=tracecat-sandbox-test,mode=max \
+              --load . > /tmp/sandbox-build.log 2>&1 &
+            sandbox_pid=$!
+            echo "TRACECAT_TEST_SANDBOX_IMAGE=tracecat-sandbox-test:ci" >> "$GITHUB_ENV"
+          fi
+
+          cleanup_bg() {
+            for pid in "$uv_sync_pid" "$sandbox_pid"; do
+              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+              fi
+            done
+          }
+          trap cleanup_bg EXIT
+
+          # Build PostgreSQL candidate image (with GHA layer cache; only unit-lock exports to avoid race)
+          base=$(jq -er '.trixie.base' deployments/postgres/images.json)
+          image=$(jq -er '.trixie.image' deployments/postgres/images.json)
+          pg_cache_args=(--cache-from type=gha,scope=tracecat-postgres)
+          if [ "${{ matrix.test_group }}" = "unit-lock" ]; then
+            pg_cache_args+=(--cache-to type=gha,scope=tracecat-postgres,mode=max)
+          fi
+          docker buildx build --load --build-arg "BASE_IMAGE=$base" \
+            "${pg_cache_args[@]}" \
+            -f deployments/postgres/Dockerfile -t "$image" .
+
+          # Fast ephemeral CI settings for Postgres, Redis, MinIO (leaves docker-compose.dev.yml untouched)
+          cat > /tmp/tracecat-ci-fast.yml <<'YAML'
           services:
             postgres_db:
-              command: ["postgres", "-c", "max_connections=500"]
+              command:
+                - postgres
+                - -c
+                - fsync=off
+                - -c
+                - synchronous_commit=off
+                - -c
+                - full_page_writes=off
+                - -c
+                - wal_level=minimal
+                - -c
+                - max_wal_senders=0
+                - -c
+                - max_connections=500
+                - -c
+                - shared_buffers=512MB
+                - -c
+                - checkpoint_timeout=30min
+              healthcheck:
+                interval: 1s
+                timeout: 2s
+                retries: 60
+                start_period: 1s
+            redis:
+              command: ["redis-server", "--save", "", "--appendonly", "no"]
+              healthcheck:
+                interval: 1s
+                timeout: 2s
+                retries: 30
+            minio:
+              healthcheck:
+                interval: 1s
+                timeout: 2s
+                retries: 30
           YAML
-            compose_files+=(-f /tmp/tracecat-ci-postgres.yml)
-          fi
+
+          compose_files=(-f docker-compose.dev.yml -f /tmp/tracecat-ci-fast.yml)
+          services=(postgres_db minio redis)
+
+          case "${{ matrix.test_group }}" in
+            temporal-*)
+              services=(temporal postgres_db minio redis)
+              cat > /tmp/tracecat-ci-temporal.yml <<'YAML'
+          services:
+            temporal_postgres_db:
+              command:
+                - postgres
+                - -c
+                - fsync=off
+                - -c
+                - synchronous_commit=off
+                - -c
+                - full_page_writes=off
+                - -c
+                - max_connections=300
+            temporal:
+              healthcheck:
+                interval: 1s
+                timeout: 5s
+                retries: 60
+          YAML
+              compose_files+=(-f /tmp/tracecat-ci-temporal.yml)
+              ;;
+          esac
 
           docker compose "${compose_files[@]}" up -d "${services[@]}"
 
@@ -167,11 +253,24 @@ jobs:
               docker compose "${compose_files[@]}" ps
               exit 124
             fi
-            sleep 5
+            sleep 1
           done
 
           echo "Waiting for Python environment sync..."
-          wait "$uv_sync_pid"
+          if ! wait "$uv_sync_pid"; then
+            cat /tmp/uv-sync.log
+            exit 1
+          fi
+          tail -n 20 /tmp/uv-sync.log
+
+          if [ -n "$sandbox_pid" ]; then
+            echo "Waiting for sandbox test image build..."
+            if ! wait "$sandbox_pid"; then
+              cat /tmp/sandbox-build.log
+              exit 1
+            fi
+            tail -n 20 /tmp/sandbox-build.log
+          fi
           trap - EXIT
 
       - name: Verify automatic vector provisioning completed
@@ -180,7 +279,7 @@ jobs:
             psql -X -U postgres -d postgres -f /usr/local/share/tracecat/pgvector.sql
 
       - name: Register Temporal search attributes
-        if: matrix.test_group == 'temporal'
+        if: startsWith(matrix.test_group, 'temporal-')
         run: |
           set -euo pipefail
 
@@ -194,7 +293,7 @@ jobs:
               exit 124
             fi
             echo "Waiting for the default Temporal namespace..."
-            sleep 2
+            sleep 1
           done
 
           attrs=(
@@ -217,7 +316,7 @@ jobs:
             tctl --address temporal:7233 --namespace default --auto_confirm \
             admin cluster add-search-attributes "${add_args[@]}"
 
-          for _ in {1..30}; do
+          for _ in {1..60}; do
             output=$(docker compose -f docker-compose.dev.yml exec -T temporal \
               tctl --address temporal:7233 --namespace default \
               admin cluster get-search-attributes --print_json true)
@@ -232,26 +331,17 @@ jobs:
               exit 0
             fi
             echo "Waiting for Temporal search attributes: ${missing[*]}"
-            sleep 2
+            sleep 1
           done
 
           echo "Timed out waiting for Temporal search attributes: ${missing[*]}"
           exit 1
 
-      - name: Build sandbox test image
-        if: matrix.test_group == 'unit-sandbox'
-        timeout-minutes: 20
-        run: |
-          # Keep image builds out of individual smoke-test deadlines and avoid
-          # concurrent xdist workers rebuilding the same Compose service image.
-          docker build --target test --tag tracecat-sandbox-test:ci .
-          echo "TRACECAT_TEST_SANDBOX_IMAGE=tracecat-sandbox-test:ci" >> "$GITHUB_ENV"
-
       # tests/integration only runs on the scheduled integration workflow.
       # These lock tests need Postgres, Redis and MinIO but not Temporal, so
-      # PRs run them here.
+      # PRs run them here in parallel with the unit shards.
       - name: Run table search lock tests
-        if: matrix.test_group == 'unit'
+        if: matrix.test_group == 'unit-lock'
         run: |
           lifecycle=tests/integration/test_table_search_lifecycle.py
           embedding=tests/integration/test_embedding_configuration.py
@@ -269,9 +359,10 @@ jobs:
             tests/integration/test_search_indexing.py::test_only_turns_that_reconcile_wait_for_row_writers
             tests/integration/test_search_indexing_storage.py::test_one_transaction_takes_the_workspace_lock_once
           )
-          uv run pytest "${lock_tests[@]}" -m "not live_secret" -ra -o faulthandler_timeout=300
+          uv run --no-sync pytest "${lock_tests[@]}" -m "not live_secret" -ra -o faulthandler_timeout=300
 
       - name: Run tests
+        if: matrix.test_group != 'unit-lock'
         env:
           TRACECAT__SYSTEM_PATH: "/usr/local/bin:/usr/bin:/bin"
           TRACECAT__EXECUTOR_BACKEND: "direct"
@@ -282,42 +373,82 @@ jobs:
           TRACECAT__DB_POOL_SIZE: "1"
           TRACECAT__DB_MAX_OVERFLOW: "2"
         run: |
-          # Container/nsjail sandbox tests dominate the unit job's tail, so they
-          # run as their own matrix group in parallel with the rest of tests/unit.
+          set -euo pipefail
+          group="${{ matrix.test_group }}"
           sandbox_tests=(
             tests/unit/test_agent_sandbox_litellm.py
             tests/unit/test_executor_sandbox_nsjail.py
             tests/unit/executor/test_run_python_sdk_context.py
           )
-          if [ "${{ matrix.test_group }}" = "unit" ]; then
-            ignore_args=()
-            for path in "${sandbox_tests[@]}"; do
-              ignore_args+=(--ignore="$path")
-            done
-            uv run pytest tests/unit "${ignore_args[@]}" -m "not live_secret" -n auto -ra -o faulthandler_timeout=300
-          elif [ "${{ matrix.test_group }}" = "unit-sandbox" ]; then
-            uv run pytest "${sandbox_tests[@]}" -m "not live_secret" -n auto -ra -o faulthandler_timeout=300
-          elif [ "${{ matrix.test_group }}" = "ee" ]; then
-            uv run pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
-          elif [ "${{ matrix.test_group }}" = "temporal" ]; then
-            # Temporal tests run with compression enabled and parallelization
-            # Worker-specific task queues in conftest.py enable safe parallel execution
-            TRACECAT_TEST_API_MODE=inprocess \
-            TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
-            TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
-            uv run pytest tests/temporal -m "not live_secret and not requires_api" -n auto -ra -o faulthandler_timeout=300
 
-            # API-backed temporal tests start a local API process against the
-            # test DB. Run them serially to avoid startup races under xdist,
-            # with enough pool headroom for concurrent gateway-backed actions.
-            TRACECAT_TEST_API_MODE=inprocess \
-            TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
-            TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
-            TRACECAT__DB_MAX_OVERFLOW=9 \
-            uv run pytest tests/temporal -m "requires_api and not live_secret" -ra -o faulthandler_timeout=300
-          else
-            uv run pytest tests/${{ matrix.test_group }} -m "not live_secret" -n auto -ra -o faulthandler_timeout=300
-          fi
+          case "$group" in
+            unit-[1-4])
+              shard_idx=$(( ${group#unit-} - 1 ))
+              mapfile -t shard_files < <(python3 - "$shard_idx" 4 <<'PY'
+          import os, pathlib, sys
+          idx, total = int(sys.argv[1]), int(sys.argv[2])
+          sandbox = {
+              "tests/unit/test_agent_sandbox_litellm.py",
+              "tests/unit/test_executor_sandbox_nsjail.py",
+              "tests/unit/executor/test_run_python_sdk_context.py",
+          }
+          files = sorted(
+              str(p) for p in pathlib.Path("tests/unit").rglob("test_*.py")
+              if str(p) not in sandbox
+          )
+          buckets = [[] for _ in range(total)]
+          weights = [0] * total
+          for f in sorted(files, key=lambda p: (-os.path.getsize(p), p)):
+              b = min(range(total), key=lambda k: weights[k])
+              buckets[b].append(f)
+              weights[b] += os.path.getsize(f)
+          for f in sorted(buckets[idx]):
+              print(f)
+          PY
+              )
+              uv run --no-sync pytest "${shard_files[@]}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+            unit-sandbox)
+              uv run --no-sync pytest "${sandbox_tests[@]}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+            ee)
+              uv run --no-sync pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
+              ;;
+            temporal-[1-2])
+              shard_idx=$(( ${group#temporal-} - 1 ))
+              mapfile -t shard_files < <(python3 - "$shard_idx" 2 <<'PY'
+          import os, pathlib, sys
+          idx, total = int(sys.argv[1]), int(sys.argv[2])
+          files = sorted(str(p) for p in pathlib.Path("tests/temporal").rglob("test_*.py"))
+          buckets = [[] for _ in range(total)]
+          weights = [0] * total
+          for f in sorted(files, key=lambda p: (-os.path.getsize(p), p)):
+              b = min(range(total), key=lambda k: weights[k])
+              buckets[b].append(f)
+              weights[b] += os.path.getsize(f)
+          for f in sorted(buckets[idx]):
+              print(f)
+          PY
+              )
+              TRACECAT_TEST_API_MODE=inprocess \
+              TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
+              TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
+              uv run --no-sync pytest "${shard_files[@]}" -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+            temporal-api)
+              # API-backed temporal tests start a local API process against the
+              # test DB. Run them serially to avoid startup races under xdist,
+              # with enough pool headroom for concurrent gateway-backed actions.
+              TRACECAT_TEST_API_MODE=inprocess \
+              TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
+              TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
+              TRACECAT__DB_MAX_OVERFLOW=9 \
+              uv run --no-sync pytest tests/temporal -m "requires_api and not live_secret" -ra -o faulthandler_timeout=300
+              ;;
+            *)
+              uv run --no-sync pytest "tests/${group}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+          esac
 
       - name: Show Docker logs on failure
         if: failure()
@@ -334,7 +465,7 @@ jobs:
           echo "=== Redis Logs ==="
           docker compose -f docker-compose.dev.yml logs redis --tail=200
 
-          if [ "${{ matrix.test_group }}" = "temporal" ]; then
+          if [[ "${{ matrix.test_group }}" == temporal-* ]]; then
             echo "=== Temporal Logs ==="
             docker compose -f docker-compose.dev.yml logs temporal --tail=200
           fi

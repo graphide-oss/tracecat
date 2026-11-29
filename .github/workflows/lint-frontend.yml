@@ -1,6 +1,7 @@
 name: Frontend code quality
 
 on:
+  workflow_dispatch:
   push:
     branches: ["main"]
     paths:
@@ -25,7 +26,7 @@ permissions:
 
 jobs:
   quality:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -40,18 +41,11 @@ jobs:
             pyproject.toml
             uv.lock
 
-      - name: Install Python dependencies
-        run: uv sync --no-install-project
-
       - name: Setup Biome
         uses: biomejs/setup-biome@4c91541eaada48f67d7dbd7833600ce162b68f51 # v2
         with:
           working-dir: frontend/
           version: 2.0.4
-
-      - name: Run Biome
-        working-directory: frontend
-        run: biome ci .
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -78,17 +72,24 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-pnpm-store-
 
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: pnpm install --frozen-lockfile
-
-      - name: Check frontend client is up to date
+      - name: Install Python and frontend dependencies and run Biome in parallel
         run: |
+          set -euo pipefail
+          uv sync --no-install-project > /tmp/uv.log 2>&1 &
+          p_uv=$!
+          (cd frontend && pnpm install --frozen-lockfile) > /tmp/pnpm.log 2>&1 &
+          p_pnpm=$!
+          (cd frontend && biome ci .) > /tmp/biome.log 2>&1 &
+          p_biome=$!
+          wait "$p_biome" || { cat /tmp/biome.log; exit 1; }
+          wait "$p_uv" || { cat /tmp/uv.log; exit 1; }
+          wait "$p_pnpm" || { cat /tmp/pnpm.log; exit 1; }
+
+      - name: Check frontend client is up to date and run TypeScript type check
+        run: |
+          set -euo pipefail
           pnpm -C frontend generate-client-ci
           # openapi-ts output style doesn't match repo formatting; normalize generated client only
           pnpm -C frontend exec biome check --write src/client
           git diff --exit-code frontend/src/client/
-
-      - name: Run TypeScript type check
-        working-directory: frontend
-        run: pnpm run typecheck
+          pnpm -C frontend run typecheck

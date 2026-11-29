@@ -16,7 +16,7 @@ jobs:
   # This resolves each pushed subject back to its PR and adds what the config
   # says it should carry. It only ever adds, so re-running is a no-op.
   backfill:
-    if: github.event_name == 'push'
+    if: github.repository == 'TracecatHQ/tracecat' && github.event_name == 'push'
     runs-on: blacksmith-2vcpu-ubuntu-2204
     timeout-minutes: 10
     permissions:
@@ -142,7 +142,7 @@ jobs:
     # is the release path. A transient `gh api` failure in the backfill must not
     # stop the draft from updating.
     needs: backfill
-    if: ${{ !cancelled() && github.event_name == 'push' }}
+    if: ${{ github.repository == 'TracecatHQ/tracecat' && !cancelled() && github.event_name == 'push' }}
     runs-on: blacksmith-4vcpu-ubuntu-2204
     timeout-minutes: 10
     permissions:
@@ -224,7 +224,7 @@ jobs:
   # cannot write to them. Fork PRs are labelled by the backfill job once they
   # land on main.
   autolabel:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.repository == 'TracecatHQ/tracecat' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: blacksmith-4vcpu-ubuntu-2204
     timeout-minutes: 10
     permissions:
