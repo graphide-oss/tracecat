@@ -33,6 +33,7 @@ permissions:
 
 env:
   UV_SYSTEM_PYTHON: 1
+  UV_COMPILE_BYTECODE: 1
 
 jobs:
   test-custom-registry-install:
@@ -48,6 +49,7 @@ jobs:
         with:
           version: "0.13.4"
           enable-cache: true
+          cache-suffix: custom-registry
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
@@ -68,7 +70,7 @@ jobs:
           .venv/bin/python -c "import custom_actions"
 
   test-all:
-    runs-on: graphide-linux-x64-32
+    runs-on: ${{ matrix.test_group == 'unit-sandbox' && 'graphide-linux-x64-32' || 'graphide-linux-x64-16' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -79,10 +81,13 @@ jobs:
           - unit-2
           - unit-3
           - unit-4
+          - unit-5
+          - unit-6
           - unit-sandbox
           - registry
           - temporal-1
           - temporal-2
+          - temporal-3
           - temporal-api
           # - ee # TODO: re-enable this when we have tests
     steps:
@@ -95,6 +100,7 @@ jobs:
         with:
           version: "0.13.4"
           enable-cache: true
+          cache-suffix: test-all-v2
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
@@ -104,7 +110,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Restore compiled Python virtualenv cache
+        id: venv-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .venv
+          key: tracecat-venv-py312-v1-${{ hashFiles('pyproject.toml', 'uv.lock', 'packages/*/pyproject.toml') }}
+
+      - name: Restore PostgreSQL candidate image cache
+        id: pg-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/pg-image-cache
+          key: tracecat-pg-image-v1-${{ hashFiles('deployments/postgres/**', 'scripts/postgres/**') }}
+
+      - name: Expose GitHub runtime for BuildKit GHA cache
+        if: matrix.test_group == 'unit-sandbox'
+        uses: crazy-max/ghaction-github-runtime@v3
+
       - name: Set up Docker Buildx
+        if: matrix.test_group == 'unit-sandbox'
         uses: docker/setup-buildx-action@v3
 
       - name: Run environment setup script
@@ -117,15 +142,23 @@ jobs:
       - name: Check automatic Compose pgvector wiring
         run: bash scripts/tests/test_pgvector_compose.sh
 
-      - name: Build images, start core Docker services, and sync Python deps in parallel
+      - name: Prepare images, start core Docker services, and sync Python deps in parallel
         run: |
           set -euo pipefail
 
-          # Start Python dependency sync immediately in background
-          uv sync --frozen > /tmp/uv-sync.log 2>&1 &
+          # Sync Python environment and pre-compile repo/test bytecode in background
+          (
+            if [ "${{ steps.venv-cache.outputs.cache-hit }}" = "true" ]; then
+              uv sync --frozen --offline --no-install-workspace || uv sync --frozen
+              uv sync --frozen --offline --no-deps
+            else
+              uv sync --frozen
+            fi
+            .venv/bin/python -m compileall -q -j0 tracecat packages tests
+          ) > /tmp/uv-sync.log 2>&1 &
           uv_sync_pid=$!
 
-          # For unit-sandbox, build sandbox test image concurrently with Postgres build and services
+          # For unit-sandbox, build sandbox test image concurrently with services using BuildKit GHA cache
           sandbox_pid=""
           if [ "${{ matrix.test_group }}" = "unit-sandbox" ]; then
             docker buildx build \
@@ -147,16 +180,20 @@ jobs:
           }
           trap cleanup_bg EXIT
 
-          # Build PostgreSQL candidate image (with GHA layer cache; only unit-lock exports to avoid race)
-          base=$(jq -er '.trixie.base' deployments/postgres/images.json)
-          image=$(jq -er '.trixie.image' deployments/postgres/images.json)
-          pg_cache_args=(--cache-from type=gha,scope=tracecat-postgres)
-          if [ "${{ matrix.test_group }}" = "unit-lock" ]; then
-            pg_cache_args+=(--cache-to type=gha,scope=tracecat-postgres,mode=max)
+          # Load cached PostgreSQL candidate image or build from deployments/postgres/Dockerfile
+          pg_tar="/tmp/pg-image-cache/tracecat-postgres.tar.zst"
+          if [ -f "$pg_tar" ]; then
+            echo "Loading cached PostgreSQL candidate image..."
+            zstd -dc "$pg_tar" | docker load
+          else
+            echo "Building PostgreSQL candidate image..."
+            bash scripts/postgres/build-image.sh
+            if [ "${{ matrix.test_group }}" = "unit-lock" ]; then
+              mkdir -p /tmp/pg-image-cache
+              image=$(jq -er '.trixie.image' deployments/postgres/images.json)
+              docker save "$image" | zstd -T0 -3 -o "$pg_tar"
+            fi
           fi
-          docker buildx build --load --build-arg "BASE_IMAGE=$base" \
-            "${pg_cache_args[@]}" \
-            -f deployments/postgres/Dockerfile -t "$image" .
 
           # Fast ephemeral CI settings for Postgres, Redis, MinIO (leaves docker-compose.dev.yml untouched)
           cat > /tmp/tracecat-ci-fast.yml <<'YAML'
@@ -273,6 +310,20 @@ jobs:
           fi
           trap - EXIT
 
+      - name: Save compiled Python virtualenv cache
+        if: matrix.test_group == 'unit-lock' && steps.venv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .venv
+          key: tracecat-venv-py312-v1-${{ hashFiles('pyproject.toml', 'uv.lock', 'packages/*/pyproject.toml') }}
+
+      - name: Save PostgreSQL candidate image cache
+        if: matrix.test_group == 'unit-lock' && steps.pg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/pg-image-cache
+          key: tracecat-pg-image-v1-${{ hashFiles('deployments/postgres/**', 'scripts/postgres/**') }}
+
       - name: Verify automatic vector provisioning completed
         run: |
           docker compose -f docker-compose.dev.yml exec -T postgres_db \
@@ -359,7 +410,7 @@ jobs:
             tests/integration/test_search_indexing.py::test_only_turns_that_reconcile_wait_for_row_writers
             tests/integration/test_search_indexing_storage.py::test_one_transaction_takes_the_workspace_lock_once
           )
-          uv run --no-sync pytest "${lock_tests[@]}" -m "not live_secret" -ra -o faulthandler_timeout=300
+          .venv/bin/pytest "${lock_tests[@]}" -m "not live_secret" -ra -o faulthandler_timeout=300
 
       - name: Run tests
         if: matrix.test_group != 'unit-lock'
@@ -382,9 +433,9 @@ jobs:
           )
 
           case "$group" in
-            unit-[1-4])
+            unit-[1-6])
               shard_idx=$(( ${group#unit-} - 1 ))
-              mapfile -t shard_files < <(python3 - "$shard_idx" 4 <<'PY'
+              mapfile -t shard_files < <(python3 - "$shard_idx" 6 <<'PY'
           import os, pathlib, sys
           idx, total = int(sys.argv[1]), int(sys.argv[2])
           sandbox = {
@@ -406,34 +457,39 @@ jobs:
               print(f)
           PY
               )
-              uv run --no-sync pytest "${shard_files[@]}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              .venv/bin/pytest "${shard_files[@]}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
             unit-sandbox)
-              uv run --no-sync pytest "${sandbox_tests[@]}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              .venv/bin/pytest "${sandbox_tests[@]}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
             ee)
-              uv run --no-sync pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
+              .venv/bin/pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
               ;;
-            temporal-[1-2])
+            temporal-[1-3])
               shard_idx=$(( ${group#temporal-} - 1 ))
-              mapfile -t shard_files < <(python3 - "$shard_idx" 2 <<'PY'
-          import os, pathlib, sys
-          idx, total = int(sys.argv[1]), int(sys.argv[2])
-          files = sorted(str(p) for p in pathlib.Path("tests/temporal").rglob("test_*.py"))
-          buckets = [[] for _ in range(total)]
-          weights = [0] * total
-          for f in sorted(files, key=lambda p: (-os.path.getsize(p), p)):
-              b = min(range(total), key=lambda k: weights[k])
-              buckets[b].append(f)
-              weights[b] += os.path.getsize(f)
-          for f in sorted(buckets[idx]):
+              mapfile -t shard_files < <(python3 - "$shard_idx" <<'PY'
+          import pathlib, sys
+          idx = int(sys.argv[1])
+          s1 = {"tests/temporal/test_workflows.py"}
+          s2 = {
+              "tests/temporal/test_durable_agent_runtime_error_attribution.py",
+              "tests/temporal/test_durable_agent_workflow.py",
+              "tests/temporal/test_runtime_error_attribution.py",
+          }
+          all_files = sorted(str(p) for p in pathlib.Path("tests/temporal").rglob("test_*.py"))
+          buckets = [
+              sorted(f for f in all_files if f in s1),
+              sorted(f for f in all_files if f in s2),
+              sorted(f for f in all_files if f not in s1 and f not in s2),
+          ]
+          for f in buckets[idx]:
               print(f)
           PY
               )
               TRACECAT_TEST_API_MODE=inprocess \
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
-              uv run --no-sync pytest "${shard_files[@]}" -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              .venv/bin/pytest "${shard_files[@]}" -m "not live_secret and not requires_api" -n 10 --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
             temporal-api)
               # API-backed temporal tests start a local API process against the
@@ -443,10 +499,10 @@ jobs:
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
               TRACECAT__DB_MAX_OVERFLOW=9 \
-              uv run --no-sync pytest tests/temporal -m "requires_api and not live_secret" -ra -o faulthandler_timeout=300
+              .venv/bin/pytest tests/temporal -m "requires_api and not live_secret" -ra -o faulthandler_timeout=300
               ;;
             *)
-              uv run --no-sync pytest "tests/${group}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              .venv/bin/pytest "tests/${group}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
           esac
 
