@@ -82,11 +82,13 @@ jobs:
           - unit-4
           - unit-5
           - unit-6
+          - unit-7
           - unit-sandbox
           - registry
           - temporal-attribution
           - temporal-1
           - temporal-2
+          - temporal-api
           # - ee # TODO: re-enable this when we have tests
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -147,7 +149,9 @@ jobs:
             else
               uv sync --frozen
             fi
-            .venv/bin/python -m compileall -q -j0 tracecat packages tests
+            if [ "${{ matrix.test_group }}" != "temporal-attribution" ]; then
+              .venv/bin/python -m compileall -q -j0 tracecat packages tests
+            fi
           ) > /tmp/uv-sync.log 2>&1 &
           uv_sync_pid=$!
 
@@ -239,7 +243,7 @@ jobs:
 
           # temporal-attribution uses WorkflowEnvironment.start_local() and does not need Docker Temporal
           case "${{ matrix.test_group }}" in
-            temporal-1|temporal-2)
+            temporal-1|temporal-2|temporal-api)
               services=(temporal postgres_db minio redis)
               cat > /tmp/tracecat-ci-temporal.yml <<'YAML'
           services:
@@ -337,7 +341,7 @@ jobs:
             psql -X -U postgres -d postgres -f /usr/local/share/tracecat/pgvector.sql
 
       - name: Register Temporal search attributes
-        if: matrix.test_group == 'temporal-1' || matrix.test_group == 'temporal-2'
+        if: matrix.test_group == 'temporal-1' || matrix.test_group == 'temporal-2' || matrix.test_group == 'temporal-api'
         run: |
           set -euo pipefail
 
@@ -439,9 +443,9 @@ jobs:
           )
 
           case "$group" in
-            unit-[1-6])
+            unit-[1-7])
               shard_idx=$(( ${group#unit-} - 1 ))
-              mapfile -t shard_files < <(python3 - "$shard_idx" 6 <<'PY'
+              mapfile -t shard_files < <(python3 - "$shard_idx" 7 <<'PY'
           import os, pathlib, sys
           idx, total = int(sys.argv[1]), int(sys.argv[2])
           sandbox = {
@@ -449,17 +453,22 @@ jobs:
               "tests/unit/test_executor_sandbox_nsjail.py",
               "tests/unit/executor/test_run_python_sdk_context.py",
           }
+          def weight(p: str) -> int:
+              sz = os.path.getsize(p)
+              if p == "tests/unit/test_db_roles.py":
+                  return sz * 4
+              return sz
           files = sorted(
               str(p) for p in pathlib.Path("tests/unit").rglob("test_*.py")
               if str(p) not in sandbox
           )
           buckets = [[] for _ in range(total)]
           weights = [0] * total
-          for f in sorted(files, key=lambda p: (-os.path.getsize(p), p)):
+          for f in sorted(files, key=lambda p: (-weight(p), p)):
               b = min(range(total), key=lambda k: weights[k])
               buckets[b].append(f)
-              weights[b] += os.path.getsize(f)
-          for f in sorted(buckets[idx]):
+              weights[b] += weight(f)
+          for f in sorted(buckets[idx], key=lambda p: (-weight(p), p)):
               print(f)
           PY
               )
@@ -472,13 +481,13 @@ jobs:
               .venv/bin/pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
               ;;
             temporal-attribution)
-              # Run the long backoff attribution cases immediately at t=0 on their own workers.
+              # Run the two long backoff attribution cases immediately at t=0 with minimal worker startup overhead.
               TRACECAT_TEST_API_MODE=inprocess \
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
               .venv/bin/pytest tests/temporal/test_durable_agent_runtime_error_attribution.py \
-                -k "managed_litellm or stream_disconnect" \
-                -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+                -k "http_401 or http_429" \
+                -m "not live_secret and not requires_api" -n 2 --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
             temporal-1)
               TRACECAT_TEST_API_MODE=inprocess \
@@ -508,7 +517,8 @@ jobs:
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
               .venv/bin/pytest "${shard_files[@]}" -m "not live_secret and not requires_api" -n 10 --dist=worksteal -ra -o faulthandler_timeout=300
-
+              ;;
+            temporal-api)
               # API-backed temporal tests start a local API process against the
               # test DB. Run them serially to avoid startup races under xdist,
               # with enough pool headroom for concurrent gateway-backed actions.
@@ -517,15 +527,16 @@ jobs:
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
               TRACECAT__DB_MAX_OVERFLOW=9 \
               .venv/bin/pytest tests/temporal -m "requires_api and not live_secret" -ra -o faulthandler_timeout=300
-              ;;
-            registry)
-              .venv/bin/pytest tests/registry -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+
               TRACECAT_TEST_API_MODE=inprocess \
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
               .venv/bin/pytest tests/temporal/test_durable_agent_runtime_error_attribution.py \
-                -k "not (managed_litellm or stream_disconnect)" \
-                -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+                -k "not (http_401 or http_429)" \
+                -m "not live_secret and not requires_api" -n 10 --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+            registry)
+              .venv/bin/pytest tests/registry -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
               ;;
             *)
               .venv/bin/pytest "tests/${group}" -m "not live_secret" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
@@ -547,7 +558,7 @@ jobs:
           echo "=== Redis Logs ==="
           docker compose -f docker-compose.dev.yml logs redis --tail=200
 
-          if [[ "${{ matrix.test_group }}" == temporal-1 || "${{ matrix.test_group }}" == temporal-2 ]]; then
+          if [[ "${{ matrix.test_group }}" == temporal-1 || "${{ matrix.test_group }}" == temporal-2 || "${{ matrix.test_group }}" == temporal-api ]]; then
             echo "=== Temporal Logs ==="
             docker compose -f docker-compose.dev.yml logs temporal --tail=200
           fi
