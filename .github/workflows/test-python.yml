@@ -76,20 +76,15 @@ jobs:
       fail-fast: false
       matrix:
         test_group:
-          - unit-lock
           - unit-1
           - unit-2
           - unit-3
           - unit-4
-          - unit-5
-          - unit-6
           - unit-sandbox
           - registry
+          - temporal-attribution
           - temporal-1
           - temporal-2
-          - temporal-3
-          - temporal-4
-          - temporal-api
           # - ee # TODO: re-enable this when we have tests
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -121,13 +116,13 @@ jobs:
           path: /tmp/pg-image-cache
           key: tracecat-pg-image-v1-${{ hashFiles('deployments/postgres/**', 'scripts/postgres/**') }}
 
-      - name: Expose GitHub runtime for BuildKit GHA cache
+      - name: Restore sandbox test image cache
+        id: sandbox-cache
         if: matrix.test_group == 'unit-sandbox'
-        uses: crazy-max/ghaction-github-runtime@v3
-
-      - name: Set up Docker Buildx
-        if: matrix.test_group == 'unit-sandbox'
-        uses: docker/setup-buildx-action@v3
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/sandbox-image-cache
+          key: tracecat-sandbox-img-v1-${{ hashFiles('Dockerfile', 'docker/**', 'pyproject.toml', 'uv.lock', 'tracecat/**', 'packages/**', 'docs/docs.json') }}
 
       - name: Run environment setup script
         run: |
@@ -154,15 +149,21 @@ jobs:
           ) > /tmp/uv-sync.log 2>&1 &
           uv_sync_pid=$!
 
-          # For unit-sandbox, build sandbox test image concurrently with services using BuildKit GHA cache
+          # For unit-sandbox, load cached sandbox test image or build concurrently with services
           sandbox_pid=""
           if [ "${{ matrix.test_group }}" = "unit-sandbox" ]; then
-            docker buildx build \
-              --target test \
-              --tag tracecat-sandbox-test:ci \
-              --cache-from type=gha,scope=tracecat-sandbox-test \
-              --cache-to type=gha,scope=tracecat-sandbox-test,mode=max \
-              --load . > /tmp/sandbox-build.log 2>&1 &
+            (
+              sb_tar="/tmp/sandbox-image-cache/tracecat-sandbox-test.tar.zst"
+              if [ -f "$sb_tar" ]; then
+                echo "Loading cached sandbox test image..."
+                zstd -dc "$sb_tar" | docker load
+              else
+                echo "Building sandbox test image..."
+                docker build --target test --tag tracecat-sandbox-test:ci .
+                mkdir -p /tmp/sandbox-image-cache
+                docker save tracecat-sandbox-test:ci | zstd -T0 -1 -o "$sb_tar"
+              fi
+            ) > /tmp/sandbox-build.log 2>&1 &
             sandbox_pid=$!
             echo "TRACECAT_TEST_SANDBOX_IMAGE=tracecat-sandbox-test:ci" >> "$GITHUB_ENV"
           fi
@@ -184,7 +185,7 @@ jobs:
           else
             echo "Building PostgreSQL candidate image..."
             bash scripts/postgres/build-image.sh
-            if [ "${{ matrix.test_group }}" = "unit-lock" ]; then
+            if [ "${{ matrix.test_group }}" = "registry" ]; then
               mkdir -p /tmp/pg-image-cache
               image=$(jq -er '.trixie.image' deployments/postgres/images.json)
               docker save "$image" | zstd -T0 -3 -o "$pg_tar"
@@ -297,7 +298,7 @@ jobs:
           tail -n 20 /tmp/uv-sync.log
 
           if [ -n "$sandbox_pid" ]; then
-            echo "Waiting for sandbox test image build..."
+            echo "Waiting for sandbox test image..."
             if ! wait "$sandbox_pid"; then
               cat /tmp/sandbox-build.log
               exit 1
@@ -307,18 +308,25 @@ jobs:
           trap - EXIT
 
       - name: Save compiled Python virtualenv cache
-        if: matrix.test_group == 'unit-lock' && steps.venv-cache.outputs.cache-hit != 'true'
+        if: matrix.test_group == 'registry' && steps.venv-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .venv
           key: tracecat-venv-py312-v1-${{ hashFiles('pyproject.toml', 'uv.lock', 'packages/*/pyproject.toml') }}
 
       - name: Save PostgreSQL candidate image cache
-        if: matrix.test_group == 'unit-lock' && steps.pg-cache.outputs.cache-hit != 'true'
+        if: matrix.test_group == 'registry' && steps.pg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/pg-image-cache
           key: tracecat-pg-image-v1-${{ hashFiles('deployments/postgres/**', 'scripts/postgres/**') }}
+
+      - name: Save sandbox test image cache
+        if: matrix.test_group == 'unit-sandbox' && steps.sandbox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/sandbox-image-cache
+          key: tracecat-sandbox-img-v1-${{ hashFiles('Dockerfile', 'docker/**', 'pyproject.toml', 'uv.lock', 'tracecat/**', 'packages/**', 'docs/docs.json') }}
 
       - name: Verify automatic vector provisioning completed
         run: |
@@ -386,9 +394,9 @@ jobs:
 
       # tests/integration only runs on the scheduled integration workflow.
       # These lock tests need Postgres, Redis and MinIO but not Temporal, so
-      # PRs run them here in parallel with the unit shards.
+      # PRs run them here alongside the fast registry suite.
       - name: Run table search lock tests
-        if: matrix.test_group == 'unit-lock'
+        if: matrix.test_group == 'registry'
         run: |
           lifecycle=tests/integration/test_table_search_lifecycle.py
           embedding=tests/integration/test_embedding_configuration.py
@@ -409,7 +417,6 @@ jobs:
           .venv/bin/pytest "${lock_tests[@]}" -m "not live_secret" -ra -o faulthandler_timeout=300
 
       - name: Run tests
-        if: matrix.test_group != 'unit-lock'
         env:
           TRACECAT__SYSTEM_PATH: "/usr/local/bin:/usr/bin:/bin"
           TRACECAT__EXECUTOR_BACKEND: "direct"
@@ -429,9 +436,9 @@ jobs:
           )
 
           case "$group" in
-            unit-[1-6])
+            unit-[1-4])
               shard_idx=$(( ${group#unit-} - 1 ))
-              mapfile -t shard_files < <(python3 - "$shard_idx" 6 <<'PY'
+              mapfile -t shard_files < <(python3 - "$shard_idx" 4 <<'PY'
           import os, pathlib, sys
           idx, total = int(sys.argv[1]), int(sys.argv[2])
           sandbox = {
@@ -461,34 +468,41 @@ jobs:
             ee)
               .venv/bin/pytest packages/tracecat-ee/tests/ -m "not live_secret" -ra
               ;;
-            temporal-[1-4])
-              shard_idx=$(( ${group#temporal-} - 1 ))
-              mapfile -t shard_files < <(python3 - "$shard_idx" <<'PY'
-          import pathlib, sys
-          idx = int(sys.argv[1])
-          s1 = {"tests/temporal/test_workflows.py"}
-          s2 = {"tests/temporal/test_durable_agent_runtime_error_attribution.py"}
-          s3 = {
+            temporal-attribution)
+              TRACECAT_TEST_API_MODE=inprocess \
+              TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
+              TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
+              .venv/bin/pytest tests/temporal/test_durable_agent_runtime_error_attribution.py -m "not live_secret and not requires_api" -n auto --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+            temporal-1)
+              TRACECAT_TEST_API_MODE=inprocess \
+              TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
+              TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
+              .venv/bin/pytest \
+                tests/temporal/test_workflows.py \
+                tests/temporal/test_durable_agent_workflow.py \
+                tests/temporal/test_runtime_error_attribution.py \
+                -m "not live_secret and not requires_api" -n 12 --dist=worksteal -ra -o faulthandler_timeout=300
+              ;;
+            temporal-2)
+              mapfile -t shard_files < <(python3 - <<'PY'
+          import pathlib
+          skip = {
+              "tests/temporal/test_durable_agent_runtime_error_attribution.py",
+              "tests/temporal/test_workflows.py",
               "tests/temporal/test_durable_agent_workflow.py",
               "tests/temporal/test_runtime_error_attribution.py",
           }
-          all_files = sorted(str(p) for p in pathlib.Path("tests/temporal").rglob("test_*.py"))
-          buckets = [
-              sorted(f for f in all_files if f in s1),
-              sorted(f for f in all_files if f in s2),
-              sorted(f for f in all_files if f in s3),
-              sorted(f for f in all_files if f not in s1 and f not in s2 and f not in s3),
-          ]
-          for f in buckets[idx]:
-              print(f)
+          for p in sorted(str(p) for p in pathlib.Path("tests/temporal").rglob("test_*.py")):
+              if p not in skip:
+                  print(p)
           PY
               )
               TRACECAT_TEST_API_MODE=inprocess \
               TRACECAT__CONTEXT_COMPRESSION_ENABLED=true \
               TRACECAT__CONTEXT_COMPRESSION_THRESHOLD_KB=0 \
               .venv/bin/pytest "${shard_files[@]}" -m "not live_secret and not requires_api" -n 10 --dist=worksteal -ra -o faulthandler_timeout=300
-              ;;
-            temporal-api)
+
               # API-backed temporal tests start a local API process against the
               # test DB. Run them serially to avoid startup races under xdist,
               # with enough pool headroom for concurrent gateway-backed actions.
